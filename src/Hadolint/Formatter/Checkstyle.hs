@@ -1,97 +1,106 @@
-{-# LANGUAGE RecordWildCards #-}
-{-# LANGUAGE OverloadedStrings #-}
-
 module Hadolint.Formatter.Checkstyle
-    ( printResult
-    , formatResult
-    ) where
+  ( hWrite )
+where
 
-import qualified Data.ByteString.Builder as Builder
 import qualified Data.ByteString.Lazy.Char8 as B
-import Data.Char
-import Data.Foldable (toList)
-import Data.List (groupBy)
-import Data.Monoid ((<>), mconcat)
+import Data.Foldable
+import qualified Data.Map as Map
 import qualified Data.Text as Text
 import Hadolint.Formatter.Format
-import Hadolint.Rules (Metadata(..), RuleCheck(..))
-import ShellCheck.Interface
-import Text.Megaparsec (Stream)
+  ( Result (..),
+    errorBundlePretty,
+    errorPosition,
+    severityText,
+  )
+import Hadolint.Rule (CheckFailure (..), DLSeverity (..), RuleCode (..))
+import System.IO
+import Text.Megaparsec (TraversableStream)
 import Text.Megaparsec.Error
-import Text.Megaparsec.Pos (sourceColumn, sourceLine, sourceName, unPos)
+  ( ParseErrorBundle,
+    ShowErrorComponent,
+  )
+import Text.Megaparsec.Pos (sourceColumn, sourceLine, unPos)
+import Text.Megaparsec.Stream (VisualStream)
+import qualified Text.XML as XML
 
-data CheckStyle = CheckStyle
-    { file :: String
-    , line :: Int
-    , column :: Int
-    , impact :: String
-    , msg :: String
-    , source :: String
+errorToNode ::
+  (VisualStream s, TraversableStream s, ShowErrorComponent e) =>
+  ParseErrorBundle s e -> XML.Node
+errorToNode err =
+  XML.NodeElement XML.Element
+    { elementName = "error",
+      elementAttributes =
+        Map.fromList
+          [ ("line", Text.pack $ show $ unPos $ sourceLine $ errorPosition err),
+            ("column", Text.pack $ show $ unPos $ sourceColumn $ errorPosition err),
+            ("severity", severityText DLErrorC),
+            ("message", Text.pack $ errorBundlePretty err)
+          ],
+      elementNodes = []
     }
 
-errorToCheckStyle :: (Stream s, ShowErrorComponent e) => ParseErrorBundle s e -> CheckStyle
-errorToCheckStyle err =
-    CheckStyle
-        { file = sourceName pos
-        , line = unPos (sourceLine pos)
-        , column = unPos (sourceColumn pos)
-        , impact = severityText ErrorC
-        , msg = errorBundlePretty err
-        , source = "DL1000"
+checkToNode :: CheckFailure -> XML.Node
+checkToNode CheckFailure {..} =
+  XML.NodeElement XML.Element
+    { elementName = "error",
+      elementAttributes =
+        Map.fromList
+          [ ("line", Text.pack $ show line),
+            ("column", "1"),
+            ("severity", severityText severity),
+            ("message", message),
+            ("source", unRuleCode code)
+          ],
+      elementNodes = []
+    }
+
+renderNodes ::
+  (VisualStream s, TraversableStream s, ShowErrorComponent e) =>
+  Result s e -> [XML.Node]
+renderNodes (Result _ errors checks) =
+  if isEmpty then [] else toList ( errorNodes <> checkNodes )
+  where
+    errorNodes = fmap errorToNode errors
+    checkNodes = fmap checkToNode checks
+    isEmpty = null checks && null errors
+
+toFile ::
+  (VisualStream s, TraversableStream s, ShowErrorComponent e) =>
+  Result s e -> Maybe FilePath -> XML.Node
+toFile result filePathInReport =
+  XML.NodeElement XML.Element
+    { elementName = "file",
+      elementAttributes = Map.fromList [("name", filepath)],
+      elementNodes = renderNodes result
+    }
+  where
+    filepath = if null filePathInReport then filename result else getFilePath filePathInReport
+    filename Result {fileName=fn} = fn
+
+renderResults ::
+  (Foldable f, VisualStream s, TraversableStream s, ShowErrorComponent e) =>
+  f (Result s e) -> Maybe FilePath -> XML.Element
+renderResults results filePathInReport = XML.Element
+  { elementName = "checkstyle",
+    elementAttributes = Map.fromList [("version", "4.3")],
+    elementNodes = fmap (`toFile` filePathInReport) ( toList results )
+  }
+
+hWrite ::
+  (Foldable f, VisualStream s, TraversableStream s, ShowErrorComponent e) =>
+  Handle -> f (Result s e) -> Maybe FilePath -> IO ()
+hWrite handle results filePathInReport =
+  B.hPutStr handle $ XML.renderLBS settings document
+  where
+    settings = XML.def -- use default render settings
+    document =
+      XML.Document
+        { documentPrologue = XML.Prologue [] Nothing [],
+          documentRoot = renderResults results filePathInReport,
+          documentEpilogue = []
         }
-  where
-    pos = errorPosition err
 
-ruleToCheckStyle :: RuleCheck -> CheckStyle
-ruleToCheckStyle RuleCheck {..} =
-    CheckStyle
-        { file = Text.unpack filename
-        , line = linenumber
-        , column = 1
-        , impact = severityText (severity metadata)
-        , msg = Text.unpack (message metadata)
-        , source = Text.unpack (code metadata)
-        }
 
-toXml :: [CheckStyle] -> Builder.Builder
-toXml checks = wrap fileName (foldMap convert checks)
-  where
-    wrap name innerNode = "<file " <> attr "name" name <> ">" <> innerNode <> "</file>"
-    convert CheckStyle {..} =
-        "<error " <> -- Beging the node construction
-        attr "line" (show line) <>
-        attr "column" (show column) <>
-        attr "severity" impact <>
-        attr "message" msg <>
-        attr "source" source <>
-        "/>"
-    fileName =
-        case checks of
-            [] -> ""
-            h:_ -> file h
-
-attr :: String -> String -> Builder.Builder
-attr name value = Builder.string8 name <> "='" <> Builder.string8 (escape value) <> "' "
-
-escape :: String -> String
-escape = concatMap doEscape
-  where
-    doEscape c =
-        if isOk c
-            then [c]
-            else "&#" ++ show (ord c) ++ ";"
-    isOk x = any (\check -> check x) [isAsciiUpper, isAsciiLower, isDigit, (`elem` [' ', '.', '/'])]
-
-formatResult :: (Stream s, ShowErrorComponent e) => Result s e -> Builder.Builder
-formatResult (Result errors checks) =
-    "<?xml version='1.0' encoding='UTF-8'?><checkstyle version='4.3'>" <> xmlBody <> "</checkstyle>"
-  where
-    xmlBody = mconcat xmlChunks
-    xmlChunks = fmap toXml (groupBy sameFileName flatten)
-    flatten = toList $ checkstyleErrors <> checkstyleChecks
-    checkstyleErrors = fmap errorToCheckStyle errors
-    checkstyleChecks = fmap ruleToCheckStyle checks
-    sameFileName CheckStyle {file = f1} CheckStyle {file = f2} = f1 == f2
-
-printResult :: (Stream s, ShowErrorComponent e) => Result s e -> IO ()
-printResult result = B.putStr (Builder.toLazyByteString (formatResult result))
+getFilePath :: Maybe FilePath -> Text.Text
+getFilePath Nothing = ""
+getFilePath (Just filePath) = Text.pack filePath

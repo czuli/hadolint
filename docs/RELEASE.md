@@ -2,6 +2,11 @@
 
 Only `master` branch is used for releases.
 
+1.  Update _hadolint-docker_ entry version in the
+    [.pre-commit-hooks.yaml](../.pre-commit-hooks.yaml) file.
+    Use the new version you're going to release.
+    And push to master.
+
 1.  Create branch to update release number in `package.yaml` and
     [integration](INTEGRATION.md) guide and merge it when it pass CI.
 
@@ -14,8 +19,7 @@ Only `master` branch is used for releases.
     in a tag message.
 
     ```bash
-    export TAG=v1.2.3
-    git tag -a "$TAG" -m "$TAG" && git push origin "$TAG"
+    export TAG=v1.2.3 && git pull && git tag -a "$TAG" -m "$TAG" && git push origin master --tags && stack upload .
     ```
 
 1.  Tag creation will trigger build in _Travis_ and _AppVeyor_ which will upload
